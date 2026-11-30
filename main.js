@@ -124,6 +124,7 @@ const DEFAULT_SETTINGS = {
   recFolder: 'Cantonese/录音',
   statsFolder: 'Cantonese/学习记录',
   recRawMic: true,
+  cacheAudio: true,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1772,7 +1773,10 @@ class CantoneseReaderView extends ItemView {
 
     const audio = document.createElement('audio');
     audio.preload = 'metadata';
-    audio.src = it.audio;
+    const localSrc = this.data.settings.cacheAudio !== false
+      ? localAudioUrl(this.plugin.manifest && this.plugin.manifest.id, it) : '';
+    audio.src = localSrc || it.audio;
+    try { audio.setAttribute('data-src-mode', localSrc ? 'local' : 'remote'); } catch (e) { /* ignore */ }
     audio.className = 'er-audio-el';
     bar.appendChild(audio);
     this.audioEl = audio;
@@ -4134,7 +4138,9 @@ class BlindModal extends Modal {
     const a = this.ensureAudio();
     const start = Math.max(0, (Number(seg.start) || 0) - 0.15);
     const stop = start + Math.max(0.8, segSpan(seg)) + 0.25;
-    a.src = this.item.audio;
+    const localSrc = this.plugin.data.settings.cacheAudio !== false
+      ? localAudioUrl(this.plugin.manifest && this.plugin.manifest.id, this.item) : '';
+    a.src = localSrc || this.item.audio;
     try { a.currentTime = start; } catch (e) { /* ignore */ }
     this._onTick = () => {
       if (a.currentTime >= stop) {
@@ -4459,6 +4465,117 @@ function asrWizardBaseDir(pluginId, platform, env) {
   return path.join(root, 'pineapple-asr', id);
 }
 
+/* ------------------------------------------------------------------ */
+/* 音频本地缓存：转写后留一份，断网也能听；30 集 / 1GB 上限，最旧先淘汰   */
+/* ------------------------------------------------------------------ */
+const AUDIO_CACHE_MAX_ITEMS = 30;
+const AUDIO_CACHE_MAX_BYTES = 1 * 1024 * 1024 * 1024;
+const AUDIO_CACHE_EXT_RE = /\.(mp3|m4a|aac|ogg|wav|opus)$/i;
+
+/** 缓存目录：放在应用数据目录，不进 vault、不进 Obsidian 同步/索引 */
+function audioCacheDir(pluginId, platform, env) {
+  const path = require('path');
+  return path.join(asrWizardBaseDir(pluginId, platform, env), 'audio-cache');
+}
+
+/** 文件名即条目 id + 扩展名：O(1) 定位，不维护清单、不写进 data.json */
+function audioCachePath(pluginId, itemId, audioUrl, platform, env) {
+  const path = require('path');
+  const m = String(audioUrl || '').split('?')[0].match(AUDIO_CACHE_EXT_RE);
+  const ext = (m ? m[1] : 'mp3').toLowerCase();
+  const id = String(itemId || '').replace(/[^A-Za-z0-9._-]/g, '_');
+  return path.join(audioCacheDir(pluginId, platform, env), id + '.' + ext);
+}
+
+/** 淘汰：按修改时间最旧优先，直到 <=30 个且总量 <=1GB。只在写入/清理时调用 */
+function pruneAudioCache(pluginId, platform, env) {
+  const fs = require('fs');
+  const dir = audioCacheDir(pluginId, platform, env);
+  if (!fs.existsSync(dir)) return { removed: 0, count: 0, bytes: 0 };
+  let files;
+  try { files = fs.readdirSync(dir); } catch (e) { return { removed: 0, count: 0, bytes: 0 }; }
+  const rows = [];
+  let bytes = 0;
+  for (const name of files) {
+    const p = require('path').join(dir, name);
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile()) continue;
+      rows.push({ p, size: st.size, mt: st.mtimeMs || 0 });
+      bytes += st.size;
+    } catch (e) { /* ignore */ }
+  }
+  rows.sort((a, b) => a.mt - b.mt || a.p.localeCompare(b.p));
+  let removed = 0;
+  while (rows.length > AUDIO_CACHE_MAX_ITEMS || bytes > AUDIO_CACHE_MAX_BYTES) {
+    const r = rows.shift();
+    if (!r) break;
+    try { fs.unlinkSync(r.p); removed++; bytes -= r.size; } catch (e) { /* ignore */ }
+  }
+  return { removed, count: rows.length, bytes };
+}
+
+/** 转写下载完成后调用：把音频复制一份到缓存，再执行淘汰 */
+function cacheAudioForItem(pluginId, itemId, audioUrl, srcPath, platform, env) {
+  const fs = require('fs');
+  try {
+    if (!srcPath || !fs.existsSync(srcPath)) return null;
+    const dst = audioCachePath(pluginId, itemId, audioUrl, platform, env);
+    const dir = require('path').dirname(dst);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(srcPath, dst);
+    return pruneAudioCache(pluginId, platform, env);
+  } catch (e) { return null; }
+}
+
+/** 当前缓存占用（设置页点按钮时才算，启动不扫目录） */
+function audioCacheUsage(pluginId, platform, env) {
+  const fs = require('fs');
+  const dir = audioCacheDir(pluginId, platform, env);
+  if (!fs.existsSync(dir)) return { count: 0, bytes: 0 };
+  let bytes = 0, count = 0;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const p = require('path').join(dir, name);
+      try { const st = fs.statSync(p); if (st.isFile()) { count++; bytes += st.size; } } catch (e) { /* ignore */ }
+    }
+  } catch (e) { /* ignore */ }
+  return { count, bytes };
+}
+
+/** 清空本地音频缓存 */
+function clearAudioCache(pluginId, platform, env) {
+  const fs = require('fs');
+  const dir = audioCacheDir(pluginId, platform, env);
+  let removed = 0;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const p = require('path').join(dir, name);
+      try { if (fs.statSync(p).isFile()) { fs.unlinkSync(p); removed++; } } catch (e) { /* ignore */ }
+    }
+  } catch (e) { /* ignore */ }
+  return removed;
+}
+
+/** 本地副本 -> 可播放 objectURL；没有则返回空串，调用方回退远程 URL */
+function localAudioUrl(pluginId, item, platform, env) {
+  try {
+    if (!item || !item.audio) return '';
+    const fs = require('fs');
+    const p = audioCachePath(pluginId, item.id, item.audio, platform, env);
+    if (!fs.existsSync(p)) return '';
+    if (fs.statSync(p).size < 10000) return '';
+    const buf = fs.readFileSync(p);
+    const ext = (p.match(AUDIO_CACHE_EXT_RE) || [])[1].toLowerCase();
+    const mime = ext === 'm4a' || ext === 'aac' ? 'audio/mp4'
+      : ext === 'ogg' || ext === 'opus' ? 'audio/ogg'
+      : ext === 'wav' ? 'audio/wav' : 'audio/mpeg';
+    return URL.createObjectURL(new Blob([buf], { type: mime }));
+  } catch (e) { return ''; }
+}
+
+
+
 function asrWizardUrl(file) { return ASR_WIZARD.mirrorBase + file; }
 
 function asrWizardDetectPython() {
@@ -4688,6 +4805,23 @@ class CantoneseSettingTab extends PluginSettingTab {
       window.open(FEEDBACK_DISCUSS, '_blank');
     };
     fbox.createEl('div', { cls: 'er-feedback-ver', text: '当前版本 ' + ver + ' · 提交时会自动带上版本与系统信息' });
+    // 本地音频缓存
+    const abox = containerEl.createDiv('er-feedback');
+    abox.createEl('div', { cls: 'er-feedback-title', text: '离线精听' });
+    abox.createEl('div', { cls: 'er-feedback-desc', text: '本地转写后会保留一份音频，断网也能重听。最多留 30 集或 1GB，超出自动删最旧的。缓存不进笔记库，也不上传。' });
+    const aids = abox.createDiv('er-feedback-actions');
+    const astat = aids.createEl('span', { cls: 'er-feedback-ver', text: '' });
+    const refreshUsage = () => {
+      const u = audioCacheUsage(this.plugin.manifest && this.plugin.manifest.id);
+      astat.setText('已缓存 ' + u.count + ' 集 · ' + (u.bytes / 1048576).toFixed(1) + ' MB');
+    };
+    refreshUsage();
+    aids.createEl('button', { text: '刷新占用' }).onclick = refreshUsage;
+    aids.createEl('button', { text: '清空缓存' }).onclick = async () => {
+      const n = clearAudioCache(this.plugin.manifest && this.plugin.manifest.id);
+      refreshUsage();
+      new Notice('已清理 ' + n + ' 个本地音频');
+    };
     // 可选增强状态：社区市场只装三件套；词典已内置，其余增强缺失时自动降级
     const add = optionalAddons(this.plugin);
     const addBox = containerEl.createEl('div', { cls: 'er-addons' });
@@ -5971,6 +6105,11 @@ class CantonesePlugin extends Plugin {
       if (buf.length < 10000) throw new Error('音频下载失败（只有 ' + buf.length + ' 字节）');
       fs.writeFileSync(audioPath, buf);
     }
+    // 转写前先把音频留一份到本地缓存（断网可重听），上限 30 集 / 1GB
+    if (this.data.settings.cacheAudio !== false) {
+      cacheAudioForItem((this.plugin && this.plugin.manifest && this.plugin.manifest.id) || 'pineapple-cantonese',
+        it.id, it.audio, audioPath);
+    }
     const sizeMB = (fs.statSync(audioPath).size / 1048576).toFixed(1);
     onProgress({ phase: '转写中', pct: 0, sizeMB });
 
@@ -6825,3 +6964,4 @@ module.exports.__jyutOf = (t) => jyutOf(t);
 module.exports.__words = (t) => YUE.wordAt(t, 0);
 module.exports.__findSpeechBounds = findSpeechBounds;
 module.exports.__encodeWav16 = encodeWav16;
+module.exports.__audioCache = { AUDIO_CACHE_MAX_ITEMS, AUDIO_CACHE_MAX_BYTES, audioCacheDir, audioCachePath, pruneAudioCache, cacheAudioForItem, audioCacheUsage, clearAudioCache, localAudioUrl };
