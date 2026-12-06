@@ -125,6 +125,8 @@ const DEFAULT_SETTINGS = {
   statsFolder: 'Cantonese/学习记录',
   recRawMic: true,
   cacheAudio: true,
+  markNewWords: false,
+  wordLevel: 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -2180,7 +2182,7 @@ class CantoneseReaderView extends ItemView {
       if (showTime) t.onclick = (e) => { e.stopPropagation(); this.seek(s.start || 0); };
       const main = row.createDiv('er-seg-main');
       const segText = main.createSpan({ cls: 'er-seg-text' });
-      segText.createSpan({ cls: 'er-seg-ink', text: s.text });
+      appendInk(segText, s.text, 'zh', this.data.settings.wordLevel || 0, this.plugin.data.knownWords || {});
       if (this.data.settings.showJyutping) {
         const jp = jyutLine(s.text);
         if (jp) main.createDiv({ cls: 'er-seg-jyut', text: jp });
@@ -2460,7 +2462,7 @@ class CantoneseReaderView extends ItemView {
   lookupPopup(x, y) {
     const hit = this.wordAtPoint(x, y);
     if (!hit) return;
-    this.plugin.showWordPopup(hit.word, { x, y, context: this.contextSentence(hit.node) });
+    this.plugin.showWordPopup(hit.word, { x, y, context: this.contextSentence(hit.node), clip: this.contextClip(hit.node) });
   }
 
   /** 双击查词：播放中先暂停，弹窗关掉再继续 */
@@ -2486,7 +2488,7 @@ class CantoneseReaderView extends ItemView {
     this.plugin.showWordPopup(hit.word, {
       x: ev.clientX,
       y: ev.clientY,
-      context: this.contextSentence(hit.node),
+      context: this.contextSentence(hit.node), clip: this.contextClip(hit.node),
       onClose: resume,
     });
   }
@@ -2498,7 +2500,7 @@ class CantoneseReaderView extends ItemView {
     if (sel && !sel.isCollapsed) return;
     const hit = this.wordAtPoint(ev.clientX, ev.clientY);
     if (!hit) return;
-    this.plugin.showWordPopup(hit.word, { x: ev.clientX, y: ev.clientY, context: this.contextSentence(hit.node) });
+    this.plugin.showWordPopup(hit.word, { x: ev.clientX, y: ev.clientY, context: this.contextSentence(hit.node), clip: this.contextClip(hit.node) });
   }
 
   wordAtPoint(x, y) {
@@ -2531,6 +2533,18 @@ class CantoneseReaderView extends ItemView {
     if (!word) return null;
     const s = text.indexOf(word, Math.max(0, i - 4));
     return { word, node, s: s < 0 ? i : s, e: (s < 0 ? i : s) + word.length };
+  }
+
+  /** 点词所在句子的音频片段引用（整集已缓存，按起止秒数截取播放） */
+  contextClip(node) {
+    try {
+      const row = node && node.parentElement && node.parentElement.closest ? node.parentElement.closest('.er-seg') : null;
+      if (!row || !this.segs) return null;
+      const idx = Number(row.dataset.seg);
+      const seg = this.segs[idx];
+      if (!seg || !this.itemId) return null;
+      return clipFromSeg(this.itemId, this.item && this.item.audio, seg);
+    } catch (e) { return null; }
   }
 
   contextSentence(node) {
@@ -3439,6 +3453,7 @@ class WordPopup {
       <div class="er-wp-defs">${defs}</div>
       ${opts.context ? `<div class="er-wp-ex">“${esc(opts.context)}”</div>` : ''}
       <div class="er-wp-actions">
+        ${this.plugin.data.settings.markNewWords ? '<button class="er-wp-known">认识，不再标</button>' : ''}
         <button class="er-wp-add ${already ? 'is-added' : ''}">${already ? '✓ 已在生词本' : '＋ 加入生词本'}</button>
         <button class="er-wp-dict">查粵典 ↗</button>
       </div>`;
@@ -3453,13 +3468,31 @@ class WordPopup {
         defs: info.senses.slice(0, 2).map((x) => ({ pos: x.j, def: x.d })),
         context: opts.context || '',
         source: opts.source || '',
+        clip: opts.clip || null,
       });
       add.classList.add('is-added');
       add.setText('✓ 已加入生词本');
     };
 
     const say = this.el.querySelector('.er-wp-say');
-    if (say) say.onclick = () => this.plugin.speakCantonese(word);
+    if (say) say.onclick = () => {
+      if (opts.clip) {
+        const a = new Audio();
+        const id = (this.plugin.manifest && this.plugin.manifest.id) || '';
+        if (playVocabClip(a, { clip: opts.clip }, id, process.platform, process.env)) return;
+      }
+      this.plugin.speakCantonese(word);
+    };
+    const knownBtn = this.el.querySelector('.er-wp-known');
+    if (knownBtn) knownBtn.onclick = () => {
+      if (!this.plugin.data.knownWords) this.plugin.data.knownWords = {};
+      this.plugin.data.knownWords[String(word)] = true;
+      this.plugin.save().catch(() => {});
+      knownBtn.setText('✓ 已记住');
+      for (const el of document.querySelectorAll('.er-new-word')) {
+        if (el.textContent === String(word)) el.classList.remove('er-new-word');
+      }
+    };
     // 打开弹窗就在后台合成，点 🔊 时通常已经缓存
     try { this.plugin.fetchCantoAudio(word).catch(() => {}); } catch (e) { /* ignore */ }
 
@@ -3623,6 +3656,14 @@ class VocabModal extends Modal {
     exportBtn.onclick = () => this.plugin.exportVocabCsv();
     if (dueCount) {
       const rv = bar.createEl('button', { text: `开始复习（${dueCount}）`, cls: 'mod-cta' });
+      const sp = bar.createEl('button', { text: `拼写复习（${dueCount}）` });
+      sp.onclick = () => {
+        const q = this.plugin.dueVocab();
+        if (!q.length) { new Notice('今天没有到期的词'); return; }
+        const m = new SpellReviewModal(this.app, this.plugin, q);
+        m.onDone = () => { try { this.render(); } catch (e) { /* ignore */ } };
+        m.open();
+      };
       rv.onclick = () => {
         const m = new ReviewModal(this.app, this.plugin, this.plugin.dueVocab());
         // 复习完把侧栏的「待复习」计数刷新一下（不重绘阅读区，避免播放被打断）
@@ -4012,6 +4053,27 @@ class StatModal extends Modal {
     legend.createSpan({ text: '少' });
     for (let i = 0; i < 5; i++) legend.createSpan({ cls: 'er-st-heat-cell is-l' + i });
     legend.createSpan({ text: '多' });
+
+    // 生词复习热力图（点击看当天复习的词）
+    const vh = contentEl.createDiv('er-st-chart');
+    vh.createDiv({ cls: 'er-st-sec-title', text: '生词复习 · 最近 12 周' });
+    const vgrid = vh.createDiv('er-st-heat');
+    for (const col of vocabHeatmapWeeks(this.plugin.data, now, 12)) {
+      const c = vgrid.createDiv('er-st-heat-col');
+      for (const cell of col) {
+        const d = c.createDiv('er-st-heat-cell is-v is-l' + cell.level + (cell.future ? ' is-future' : ''));
+        d.setAttribute('title', cell.future ? '' : cell.key + ' · 复习 ' + cell.n + ' 次');
+        d.onclick = () => {
+          const rec = (this.plugin.data.reviewLog || {})[cell.key];
+          const names = rec && rec.words ? rec.words.slice(-30).map((x) => x.w + (x.m === 'spell' ? '〔拼〕' : '')) : [];
+          new Notice(cell.key + (names.length ? '：' + names.join('、') : '：无记录'));
+        };
+      }
+    }
+    const vlegend = vh.createDiv('er-st-legend');
+    vlegend.createSpan({ text: '少' });
+    for (let i = 0; i < 5; i++) vlegend.createSpan({ cls: 'er-st-heat-cell is-l' + i });
+    vlegend.createSpan({ text: '多' });
 
     // 收听生物钟（近 90 天小时桶）
     const ins = this.plugin.listenInsights(now, 90);
@@ -4576,6 +4638,270 @@ function localAudioUrl(pluginId, item, platform, env) {
 
 
 
+
+/* ------------------------------------------------------------------ */
+/* 学习增强：分级标注 / 原句原声 / 拼写复习 / 复习热力图                 */
+/* ------------------------------------------------------------------ */
+const LEVEL_DATA_GZ = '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';
+let _levelMap = null;
+/** 词表：英语为 word→档位(1四级 2六级 3考研 4雅思)；中文为字→档位(1常用 2次常用) */
+function loadLevelMap() {
+  if (_levelMap) return _levelMap;
+  try {
+    const parts = JSON.parse(require('zlib').gunzipSync(Buffer.from(LEVEL_DATA_GZ, 'base64')).toString('utf8'));
+    const m = new Map();
+    for (let i = 0; i < parts.length; i++) {
+      const chunk = parts[i];
+      if (chunk.indexOf('|') >= 0) {
+        for (const w of chunk.split('|')) if (w) m.set(w, i + 1);
+      } else {
+        for (const ch of chunk) m.set(ch, i + 1);
+      }
+    }
+    _levelMap = m;
+    return m;
+  } catch (e) { return null; }
+}
+/** 取词/字档位；0=未收录（不标）。中文串取最高档 */
+function wordLevel(word, lang) {
+  const m = loadLevelMap();
+  if (!m) return 0;
+  const s = String(word == null ? '' : word);
+  if (lang === 'zh') {
+    let lv = 0;
+    for (const ch of s) { const n = m.get(ch); if (n) lv = Math.max(lv, n); }
+    return lv;
+  }
+  return m.get(s.toLowerCase()) || 0;
+}
+/** 把一句字幕写进容器：超过所选水平的词/字包 er-new-word，连续同类合并成一个 span */
+function appendInk(host, text, lang, lv, known) {
+  if (!host || typeof text !== 'string') return;
+  if (!lv) { host.createSpan({ cls: 'er-seg-ink', text }); return; }
+  const kw = known || {};
+  let buf = '', hot = false;
+  const flush = () => { if (buf) host.createSpan({ cls: 'er-seg-ink' + (hot ? ' er-new-word' : ''), text: buf }); buf = ''; };
+  const push = (s, h) => { if (h !== hot && buf) flush(); hot = h; buf += s; };
+  if (lang === 'zh') {
+    for (const ch of text) push(ch, !/\s/.test(ch) && !kw[ch] && wordLevel(ch, 'zh') > lv);
+  } else {
+    const re = /[A-Za-z][A-Za-z'-]*|[^A-Za-z\s]+|\s+/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      if (m.index > last) push(text.slice(last, m.index), false);
+      const tok = m[0];
+      const mark = /^[A-Za-z]/.test(tok) && tok.length > 1 && !kw[tok.toLowerCase()] && wordLevel(tok, 'en') > lv;
+      push(tok, mark);
+      last = m.index + tok.length;
+    }
+    if (last < text.length) push(text.slice(last), false);
+  }
+  flush();
+}
+
+/** 生词卡片的原声引用：整集已缓存在应用数据目录，这里只记文件与起止秒数 */
+function clipFromSeg(itemId, audioUrl, seg) {
+  if (!itemId || !seg) return null;
+  const s = Number(seg.start || 0), e = Number(seg.end || 0);
+  if (!(s >= 0) || !(e > s)) return null;
+  return { itemId: String(itemId), audioUrl: String(audioUrl || ''), start: s, end: e };
+}
+/** 优先播放本地原句片段：设置好 src/起点/终点后返回 true；没有本地文件返回 false */
+function playVocabClip(audioEl, v, pluginId, platform, env) {
+  const clip = v && v.clip;
+  if (!clip || !audioEl) return false;
+  try {
+    const fs = require('fs');
+    const p = audioCachePath(pluginId, clip.itemId, clip.audioUrl, platform, env);
+    if (!fs.existsSync(p)) return false;
+    const buf = fs.readFileSync(p);
+    const ext = (p.match(AUDIO_CACHE_EXT_RE) || [])[1].toLowerCase();
+    const mime = ext === 'm4a' || ext === 'aac' ? 'audio/mp4'
+      : ext === 'ogg' || ext === 'opus' ? 'audio/ogg'
+      : ext === 'wav' ? 'audio/wav' : 'audio/mpeg';
+    audioEl.src = URL.createObjectURL(new Blob([buf], { type: mime }));
+    audioEl.onloadedmetadata = () => {
+      try { audioEl.currentTime = Math.max(0, clip.start || 0); } catch (e) { /* ignore */ }
+      const pr = audioEl.play();
+      if (pr && typeof pr.catch === 'function') pr.catch(() => {});
+    };
+    if (clip.end > clip.start) {
+      audioEl.ontimeupdate = () => {
+        if (audioEl.currentTime >= clip.end) {
+          try { audioEl.pause(); } catch (e) { /* ignore */ }
+          audioEl.ontimeupdate = null;
+        }
+      };
+    }
+    return true;
+  } catch (e) { return false; }
+}
+
+/** 记一次复习（含模式），供热力图与当日明细使用 */
+function logReview(data, word, remembered, mode) {
+  if (!data) return;
+  const k = dayKey(Date.now());
+  if (!data.reviewLog) data.reviewLog = {};
+  const rec = data.reviewLog[k] || { n: 0, words: [] };
+  rec.n = (rec.n || 0) + 1;
+  if (!Array.isArray(rec.words)) rec.words = [];
+  rec.words.push({ w: String(word || ''), ok: !!remembered, m: mode || 'recall', t: Date.now() });
+  if (rec.words.length > 500) rec.words = rec.words.slice(-500);
+  data.reviewLog[k] = rec;
+}
+/** 生词复习热力图：按周对齐的 7×N 网格（周一在上），值为当天复习次数 */
+function vocabHeatmapWeeks(data, now, weeks) {
+  const t0 = now == null ? Date.now() : now;
+  const nw = weeks || 12;
+  const d = new Date(t0);
+  const dow = (d.getDay() + 6) % 7;
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const monday = today - dow * DAY_MS;
+  const log = (data && data.reviewLog) || {};
+  let maxN = 1;
+  for (const k of Object.keys(log)) maxN = Math.max(maxN, (log[k] && log[k].n) || 0);
+  const cols = [];
+  for (let w = nw - 1; w >= 0; w--) {
+    const col = [];
+    for (let day = 0; day < 7; day++) {
+      const ts = monday - w * 7 * DAY_MS + day * DAY_MS;
+      const k = dayKey(ts);
+      const n = (log[k] && log[k].n) || 0;
+      const future = ts > t0;
+      const level = future || !n ? 0 : Math.min(4, Math.ceil(n / maxN * 4));
+      col.push({ key: k, n, level, future });
+    }
+    cols.push(col);
+  }
+  return cols;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* 拼写复习：听原声把单词拼出来                                         */
+/* ------------------------------------------------------------------ */
+class SpellReviewModal extends Modal {
+  constructor(app, plugin, queue) {
+    super(app);
+    this.plugin = plugin;
+    this.queue = queue || plugin.dueVocab();
+    this.idx = 0;
+    this.done = 0;
+    this.forgot = 0;
+    this.onDone = null;
+    this.audio = null;
+    this._key = null;
+    this._feedback = null;
+  }
+
+  onOpen() {
+    this.contentEl.addClass('er-review-modal', 'er-spell-modal');
+    this._key = (ev) => {
+      if (ev.key === 'Enter' && ev.target && ev.target.tagName === 'INPUT') {
+        ev.preventDefault();
+        this.submit(this.input.value);
+      }
+    };
+    document.addEventListener('keydown', this._key);
+    this.render();
+  }
+
+  onClose() {
+    if (this._key) document.removeEventListener('keydown', this._key);
+    if (this.audio) { try { this.audio.pause(); } catch (e) { /* ignore */ } }
+    this.contentEl.empty();
+    if (this.onDone) { try { this.onDone(); } catch (e) { /* ignore */ } }
+  }
+
+  play() {
+    const v = this.queue[this.idx];
+    if (!v) return;
+    if (!this.audio) this.audio = new Audio();
+    try { this.audio.pause(); } catch (e) { /* ignore */ }
+    const id = (this.plugin.manifest && this.plugin.manifest.id) || '';
+    if (!playVocabClip(this.audio, v, id, process.platform, process.env)) {
+      this.audio.onloadedmetadata = null;
+      this.audio.ontimeupdate = null;
+      this.audio.src = v.audio || '';
+      const pr = this.audio.play();
+      if (pr && typeof pr.catch === 'function') pr.catch(() => {});
+    }
+  }
+
+  render() {
+    const { contentEl } = this;
+    contentEl.empty();
+    const total = this.queue.length;
+    if (this.idx >= total) return this.renderDone();
+    const v = this.queue[this.idx];
+
+    const head = contentEl.createDiv('er-rv-head');
+    head.createSpan({ cls: 'er-rv-prog', text: '拼写 ' + (this.idx + 1) + ' / ' + total });
+    head.createSpan({ cls: 'er-rv-stat', text: '拼对 ' + this.done + ' · 拼错 ' + this.forgot });
+
+    contentEl.createDiv({ cls: 'er-spell-hint', text: '听原声，把单词拼出来（回车提交）' });
+    const card = contentEl.createDiv('er-rv-card er-spell-card');
+    const say = card.createEl('button', { cls: 'er-spell-say', text: '🔊 播放原声' });
+    say.onclick = () => this.play();
+    if (v.context) card.createDiv({ cls: 'er-spell-ctx', text: '“' + v.context + '”' });
+
+    this.input = card.createEl('input', { cls: 'er-spell-input', attr: { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '在这里拼写…' } });
+    this.input.value = '';
+    const btn = card.createEl('button', { cls: 'mod-cta er-spell-submit', text: '提交（回车）' });
+    btn.onclick = () => this.submit(this.input.value);
+    this.feedback = card.createDiv('er-spell-feedback');
+    setTimeout(() => { try { this.input.focus(); } catch (e) { /* ignore */ } }, 0);
+    this.play();
+  }
+
+  async submit(val) {
+    if (this._feedback) return;
+    const v = this.queue[this.idx];
+    if (!v) return;
+    const target = String(v.word || '').toLowerCase().trim();
+    const got = String(val || '').toLowerCase().trim();
+    const ok = got === target;
+    let html = '';
+    if (ok) {
+      html = '<span class="er-spell-ok">✓ 拼对了：' + this.esc(target) + '</span>';
+    } else {
+      let marked = '';
+      for (let i = 0; i < Math.max(target.length, got.length); i++) {
+        const a = target[i], b = got[i];
+        if (a && b && a === b) marked += '<span class="er-spell-good">' + this.esc(a) + '</span>';
+        else if (a) marked += '<span class="er-spell-bad">' + this.esc(a) + '</span>';
+      }
+      html = '<span class="er-spell-no">✗ 正确拼写：</span>' + marked + (got ? '　<span class="er-spell-no">你写的：' + this.esc(got) + '</span>' : '');
+    }
+    this.feedback.innerHTML = html;
+    this._feedback = true;
+    try { await this.plugin.reviewVocab(v.word, ok); } catch (e) { /* ignore */ }
+    try { logReview(this.plugin.data, v.word, ok, 'spell'); } catch (e) { /* ignore */ }
+    if (ok) this.done += 1; else this.forgot += 1;
+    setTimeout(() => {
+      this._feedback = null;
+      this.idx += 1;
+      this.render();
+    }, ok ? 700 : 1500);
+  }
+
+  esc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  renderDone() {
+    const { contentEl } = this;
+    const box = contentEl.createDiv('er-rv-done');
+    box.createDiv({ cls: 'er-rv-done-title', text: '这一轮拼完了' });
+    box.createDiv({ cls: 'er-rv-done-sum', text: '拼对 ' + this.done + ' 个，拼错 ' + this.forgot + ' 个' });
+    const left = this.plugin.dueVocab().length;
+    box.createDiv({ cls: 'er-rv-done-sub', text: left ? '还有 ' + left + ' 个待复习' : '今天没有到期的词了' });
+    const close = box.createEl('button', { cls: 'mod-cta', text: '关闭' });
+    close.onclick = () => this.close();
+  }
+}
+
+
 function asrWizardUrl(file) { return ASR_WIZARD.mirrorBase + file; }
 
 function asrWizardDetectPython() {
@@ -4805,6 +5131,22 @@ class CantoneseSettingTab extends PluginSettingTab {
       window.open(FEEDBACK_DISCUSS, '_blank');
     };
     fbox.createEl('div', { cls: 'er-feedback-ver', text: '当前版本 ' + ver + ' · 提交时会自动带上版本与系统信息' });
+    // 分级生词标注
+    const lbox = containerEl.createDiv('er-feedback');
+    lbox.createEl('div', { cls: 'er-feedback-title', text: '生词标注' });
+    lbox.createEl('div', { cls: 'er-feedback-desc', text: '在字幕里标出超出你水平的词，点词查义并可加入生词本；点「认识」的词以后不再标。' });
+    new Setting(lbox)
+      .setName('标出超纲词')
+      .setDesc('关闭后字幕保持原样，不影响点词查义')
+      .addToggle((t) => t.setValue(!!this.plugin.data.settings.markNewWords).onChange(async (v) => {
+        this.plugin.data.settings.markNewWords = v; await this.plugin.save();
+      }));
+    new Setting(lbox)
+      .setName('我的水平')
+      .addDropdown((d) => d.addOptions({'0': '不标','1': '常用字','2': '次常用字'})
+        .setValue(String(this.plugin.data.settings.wordLevel || 0))
+        .onChange(async (v) => { this.plugin.data.settings.wordLevel = Number(v); await this.plugin.save(); }));
+
     // 本地音频缓存
     const abox = containerEl.createDiv('er-feedback');
     abox.createEl('div', { cls: 'er-feedback-title', text: '离线精听' });
@@ -6200,6 +6542,7 @@ class CantonesePlugin extends Plugin {
     }
     v.reviews = (v.reviews || 0) + 1;
     v.lastReview = now;
+    logReview(this.data, word, remembered, 'recall');
     v.dueAt = now + SRS_INTERVALS[v.level] * DAY_MS;
     await this.save();
     this.rewriteVocabFile().catch(() => {});
@@ -6559,6 +6902,7 @@ class CantonesePlugin extends Plugin {
       gloss: entry.gloss || '',
       defs: entry.defs || [],
       audio: entry.audio || '',
+      clip: entry.clip || null,
       context: entry.context || '',
       source: entry.source || '',
       ts: Date.now(),
@@ -6965,3 +7309,4 @@ module.exports.__words = (t) => YUE.wordAt(t, 0);
 module.exports.__findSpeechBounds = findSpeechBounds;
 module.exports.__encodeWav16 = encodeWav16;
 module.exports.__audioCache = { AUDIO_CACHE_MAX_ITEMS, AUDIO_CACHE_MAX_BYTES, audioCacheDir, audioCachePath, pruneAudioCache, cacheAudioForItem, audioCacheUsage, clearAudioCache, localAudioUrl };
+module.exports.__learn170 = { loadLevelMap, wordLevel, appendInk, clipFromSeg, playVocabClip, logReview, vocabHeatmapWeeks, SpellReviewModal, LEVEL_DATA_GZ };
