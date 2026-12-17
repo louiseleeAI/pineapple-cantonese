@@ -93,11 +93,11 @@ Fexingo 的字幕是纯文本、没有时间轴。这种会在顶部提示「没
 
 不配也能正常用——听、读、查词、跟读、笔记都跑得动，只是没字幕的节目不会有逐句文本。
 
-**最简单：一键安装。** 首次打开的欢迎页有「**一键安装本地转写（可选）**」按钮，直接点它即可；也可以到 `设置 → 第三方插件 → 菠萝粤语精听`，在设置页下方「不想折腾？用一键安装」处点「**一键安装本地转写**」，或按 `Ctrl/Cmd+P` 搜「一键安装本地转写」。插件会在本机依次完成：检测 Python → 建独立虚拟环境 → 用清华源装 `sherpa-onnx` 与 `av` → 写入转写脚本 → 下载 SenseVoice 模型（约 240MB，走 hf-mirror）→ 自动填好路径并检测。全程有进度条，不上传任何音频或笔记。依赖锁了版本（`sherpa-onnx==2.0.1`、`av==14.2.0`），模型下载后会逐个校验 SHA256，损坏自动重下。
+**最简单：一键安装。** 首次打开的欢迎页有「**一键安装本地转写（可选）**」按钮，直接点它即可；也可以到 `设置 → 第三方插件 → 菠萝粤语精听`，在设置页下方「不想折腾？用一键安装」处点「**一键安装本地转写**」，或按 `Ctrl/Cmd+P` 搜「一键安装本地转写」。**电脑上没装 Python 也能用**：Windows 上插件会自动下载一份官方便携版 Python（约 11MB，绿色解压、无需管理员权限、不写注册表），已装 Python 但没加进 PATH 也会自动扫描到。之后依次完成：准备独立环境 → 用清华源装 `sherpa-onnx` 与 `av` → 写入转写脚本 → 下载 SenseVoice 模型（约 240MB，走 hf-mirror）→ 自动填好路径并检测。全程有进度条，不上传任何音频或笔记。依赖锁了版本（`sherpa-onnx==2.0.1`、`av==14.2.0`），Python 包和模型都会校验 SHA256，损坏自动重下。macOS / Linux 暂不支持自动装 Python，向导会打开 python.org 引导你手动安装。
 
 装好后，打开一集没有字幕的节目，会看到「一键安装本地转写并转写这一集」按钮：已配置时按钮显示为「本地转写这一集（约 N 分钟）」，直接点即可生成逐句字幕。若音频因为**地区限制 / 网络问题**下载失败，会给出中文提示，可换源、手动粘贴字幕或检查代理后重试。
 
-需要本机先装 Python 3（[python.org](https://www.python.org/downloads/)，安装时勾选 Add Python to PATH）。装完的文件放在系统应用数据目录 `pineapple-asr/pineapple-cantonese/`（Windows 在 `%LOCALAPPDATA%`，macOS 在 `~/Library/Application Support`，Linux 在 `~/.local/share`），不在插件目录里——Obsidian 更新插件时不会冲掉环境，也不会进笔记。
+Windows 上无需预先安装 Python——向导会自动装好便携版（macOS / Linux 需先到 [python.org](https://www.python.org/downloads/) 装 Python 3 并勾选 Add Python to PATH）。所有安装文件放在系统应用数据目录 `pineapple-asr/pineapple-cantonese/`（Windows 在 `%LOCALAPPDATA%`，macOS 在 `~/Library/Application Support`，Linux 在 `~/.local/share`），含 `python/`（自动装的便携版）或 `.venv/`（用系统 Python 时）+ `model/`，不在插件目录里——Obsidian 更新插件时不会冲掉环境，也不会进笔记。
 
 手动配置也可以（适合已有 Python 环境的用户）：
 

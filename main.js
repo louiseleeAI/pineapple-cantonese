@@ -4393,7 +4393,7 @@ class WelcomeModal extends Modal {
     const ul = el.createEl('ul');
     ul.createEl('li', { text: '多数学习源自带文字稿，打开就逐句高亮，无需设置。' });
     ul.createEl('li', { text: '没有字幕的节目，可以手动粘贴 SRT / VTT 字幕来做逐句精听。' });
-    ul.createEl('li', { text: '想要「自动转写」属于可选增强：需要本机 Python 环境，不是必需的。' });
+    ul.createEl('li', { text: '「自动转写」是可选增强：电脑上没装 Python 也没关系，点一键安装会自动装好，不用自己配置。' });
 
     el.createEl('h3', { text: '想开自动转写 / 跟读打分加速？' });
     el.createEl('p', {
@@ -4553,6 +4553,10 @@ const ASR_SETUP = {
 /* >>> ASR_WIZARD_BEGIN */
 const ASR_WIZARD = {
   pipIndex: 'https://pypi.tuna.tsinghua.edu.cn/simple',
+  // 便携 Python（仅 Windows 自动装）：官方 embeddable 包，SHA256 来自 python.org 签名文件
+  pythonUrl: 'https://mirrors.huaweicloud.com/python/3.11.9/python-3.11.9-embed-amd64.zip',
+  pythonSha256: '009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b',
+  getPipUrl: 'https://bootstrap.pypa.io/get-pip.py',
   pkgs: 'sherpa-onnx==2.0.1 av==14.2.0',
   modelFiles: [
     ['tokens.txt', 315894, 'tokens.txt', 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc'],
@@ -4953,19 +4957,114 @@ class SpellReviewModal extends Modal {
 
 function asrWizardUrl(file) { return ASR_WIZARD.mirrorBase + file; }
 
+/** 校验某个 python.exe 是否可用（Python 3），可用返回 {exe, version}。 */
+function asrWizardProbePython(exe) {
+  const { spawnSync } = require('child_process');
+  try {
+    const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 8000 });
+    const ver = ((r.stdout || '') + (r.stderr || '')).trim();
+    if (r.status === 0 && /Python\s+3\.\d+/.test(ver)) return { exe, version: ver };
+  } catch (e) { /* 不可用 */ }
+  return null;
+}
+
+/**
+ * 探测可用 Python：先查系统 PATH 与 py 启动器；再扫描 Windows 常见安装位置
+ * （很多小白装了 Python 但没勾 Add to PATH，这里兜底）。返回 {exe, version} 或 {error}。
+ */
 function asrWizardDetectPython() {
   const { spawnSync } = require('child_process');
-  const tries = [['python', ['--version']], ['python3', ['--version']], ['py', ['-3', '--version']]];
+  const fs = require('fs');
+  const path = require('path');
+  const cmds = [['python', ['--version']], ['python3', ['--version']], ['py', ['-3', '--version']]];
   const out = [];
-  for (const [exe, args] of tries) {
+  for (const [exe, args] of cmds) {
     try {
       const r = spawnSync(exe, args, { encoding: 'utf8', timeout: 8000 });
       const ver = ((r.stdout || '') + (r.stderr || '')).trim();
       if (r.status === 0 && /Python\s+3\.\d+/.test(ver)) return { exe, version: ver };
+      if (exe === 'py' && r.status === 0) {
+        try {
+          const l = spawnSync('py', ['-3', '-c', 'import sys;print(sys.executable)'], { encoding: 'utf8', timeout: 8000 });
+          const p = (l.stdout || '').trim();
+          if (p && fs.existsSync(p)) { const hit = asrWizardProbePython(p); if (hit) return hit; }
+        } catch (e) { /* ignore */ }
+      }
       if (ver) out.push(exe + ': ' + ver.slice(0, 60));
     } catch (e) { /* 继续试下一个 */ }
   }
+  if (process.platform === 'win32') {
+    const roots = [];
+    if (process.env.LOCALAPPDATA) roots.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Python'));
+    if (process.env.PROGRAMFILES) roots.push(path.join(process.env.PROGRAMFILES, 'Python'));
+    if (process.env['ProgramFiles(x86)']) roots.push(path.join(process.env['ProgramFiles(x86)'], 'Python'));
+    roots.push(path.join(require('os').homedir(), 'AppData', 'Local', 'Programs', 'Python'));
+    for (const root of roots) {
+      try {
+        if (!fs.existsSync(root)) continue;
+        const dirs = fs.readdirSync(root).filter((d) => /^Python3\d+$/i.test(d)).sort().reverse();
+        for (const d of dirs) {
+          const hit = asrWizardProbePython(path.join(root, d, 'python.exe'));
+          if (hit) return hit;
+        }
+      } catch (e) { /* 该目录不可读，继续 */ }
+    }
+  }
   return { error: out.join(' | ') || '没找到 Python 3' };
+}
+
+/** 自动安装「便携版 Python」：绿色解压、无需管理员、不写注册表/系统盘。仅 Windows。 */
+async function asrWizardInstallPortable(base, onProgress, onLog) {
+  const fs = require('fs');
+  const path = require('path');
+  const pyDir = path.join(base, 'python');
+  const pyExe = process.platform === 'win32' ? path.join(pyDir, 'python.exe') : path.join(pyDir, 'bin', 'python3');
+  if (fs.existsSync(pyExe) && asrWizardProbePython(pyExe)) {
+    if (onLog) onLog('已安装便携 Python：' + pyExe);
+    return { exe: pyExe, version: 'portable' };
+  }
+  if (process.platform !== 'win32') {
+    throw new Error('这台系统暂不支持自动安装 Python，请到 python.org 下载安装后重试');
+  }
+  if (onProgress) onProgress('下载便携 Python（约 11 MB）…');
+  fs.mkdirSync(pyDir, { recursive: true });
+  const zipPath = path.join(base, 'python-embed.zip');
+  await asrWizardDownload(ASR_WIZARD.pythonUrl, zipPath, (got, total) => {
+    if (onProgress && total) onProgress('下载便携 Python ' + Math.round(got / total * 100) + '%');
+  });
+  const hash = await asrWizardSha256(zipPath);
+  if (hash !== ASR_WIZARD.pythonSha256) {
+    try { fs.unlinkSync(zipPath); } catch (_) {}
+    throw new Error('Python 安装包校验失败，已删除，请检查网络后重试');
+  }
+  if (onLog) onLog('Python 安装包校验通过');
+  if (onProgress) onProgress('解压 Python…');
+  await asrWizardRun('powershell',
+    ['-NoProfile', '-NonInteractive', '-Command',
+      'Expand-Archive -LiteralPath \'' + zipPath.replace(/'/g, "''") + '\' -DestinationPath \'' + pyDir.replace(/'/g, "''") + '\' -Force'],
+    { windowsHide: true }, (l) => { if (onLog && l) onLog(l); });
+  if (!fs.existsSync(pyExe)) throw new Error('Python 解压失败，请重试');
+  const pth = path.join(pyDir, 'python311._pth');
+  if (fs.existsSync(pth)) {
+    let txt = fs.readFileSync(pth, 'utf8').replace(/^#import site/m, 'import site');
+    if (txt.indexOf('import site') < 0) txt += '\nimport site\n';
+    fs.writeFileSync(pth, txt, 'utf8');
+  }
+  if (onProgress) onProgress('安装依赖管理器…');
+  const getPip = path.join(base, 'get-pip.py');
+  await asrWizardDownload(ASR_WIZARD.getPipUrl, getPip);
+  const tmp = path.join(base, 'tmp');
+  fs.mkdirSync(tmp, { recursive: true });
+  const env = Object.assign({}, process.env, {
+    TMPDIR: tmp, TEMP: tmp, TMP: tmp,
+    PIP_CACHE_DIR: path.join(base, 'pip-cache'),
+  });
+  await asrWizardRun(pyExe, [getPip, '--no-warn-script-location', '-i', ASR_WIZARD.pipIndex],
+    { env, windowsHide: true }, (l) => { if (onLog && l) onLog(l); });
+  const probe = asrWizardProbePython(pyExe);
+  if (!probe) throw new Error('便携 Python 安装后无法运行，请重试');
+  if (onLog) onLog('便携 Python 就绪：' + pyExe);
+  return { exe: pyExe, version: (probe.version || 'portable'), portable: true };
 }
 
 /** 流式计算文件 SHA256，避免大文件一次读入内存。 */
@@ -5044,7 +5143,7 @@ class AsrWizardModal extends Modal {
     el.addClass('er-wizard');
     el.createEl('h2', { text: '一键安装本地转写' });
     el.createEl('p', { cls: 'er-wizard-lead',
-      text: '全程在本机完成：装 Python 依赖、下载脚本与模型，不上传任何音频或笔记。约 240 MB 下载，首次几分钟。' });
+      text: '全程在本机自动完成：没装 Python 会自动装好（无需管理员权限），再装依赖、脚本和模型，不上传任何音频或笔记。首次约几分钟。' });
     this.statusEl = el.createEl('div', { cls: 'er-wizard-status', text: '准备就绪，点下面开始。' });
     this.bar = el.createEl('div', { cls: 'er-wizard-bar' });
     this.barFill = this.bar.createDiv({ cls: 'er-wizard-bar-fill' });
@@ -5076,28 +5175,49 @@ class AsrWizardModal extends Modal {
     const fs = require('fs');
     const path = require('path');
     try {
-      this.status('① 检测 Python…'); this.pct(5);
-      const py = asrWizardDetectPython();
-      if (!py || !py.exe) throw new Error('没找到 Python 3。请先到 python.org 下载安装（安装时勾选 Add Python to PATH），装完再点开始。' + (py && py.error ? '\n' + py.error : ''));
-      this.log('Python：' + py.exe + '（' + py.version + '）');
-
       const base = asrWizardBaseDir(this.plugin.manifest && this.plugin.manifest.id);
       fs.mkdirSync(base, { recursive: true });
 
-      this.status('② 创建独立环境…'); this.pct(15);
-      const venv = path.join(base, '.venv');
-      const pyInVenv = (process.platform === 'win32')
-        ? path.join(venv, 'Scripts', 'python.exe')
-        : path.join(venv, 'bin', 'python');
-      if (!fs.existsSync(pyInVenv)) {
-        await asrWizardRun(py.exe, ['-m', 'venv', venv], {}, (l) => this.log(l));
+      // 1) Python：先找系统里的，找不到就在 Windows 上自动装便携版
+      this.status('① 检测 Python…'); this.pct(5);
+      let py = asrWizardDetectPython();
+      if (!py || !py.exe) {
+        if (process.platform === 'win32') {
+          this.log('系统里没找到 Python，自动安装便携版（无需管理员权限）…');
+          py = await asrWizardInstallPortable(base, (s) => this.status('① ' + s), (l) => this.log(l));
+        } else {
+          window.open('https://www.python.org/downloads/');
+          throw new Error('这台系统暂不支持自动安装。已打开 python.org，请安装 Python 3 后重试（安装时勾选 Add Python to PATH）。');
+        }
       }
       if (this.cancelled) throw new Error('已取消');
-      this.log('虚拟环境：' + pyInVenv);
+      this.log('Python：' + py.exe + '（' + py.version + '）' + (py.portable ? ' · 便携版' : ''));
+
+      const tmp = path.join(base, 'tmp');
+      fs.mkdirSync(tmp, { recursive: true });
+      const runEnv = Object.assign({}, process.env, {
+        TMPDIR: tmp, TEMP: tmp, TMP: tmp,
+        PIP_CACHE_DIR: path.join(base, 'pip-cache'),
+      });
+
+      // 2) 独立环境：便携版没有 venv 模块，直接用它自己；系统 Python 则建 venv 隔离
+      this.status('② 准备独立环境…'); this.pct(15);
+      let pyRun = py.exe;
+      if (!py.portable) {
+        const venv = path.join(base, '.venv');
+        pyRun = (process.platform === 'win32')
+          ? path.join(venv, 'Scripts', 'python.exe')
+          : path.join(venv, 'bin', 'python');
+        if (!fs.existsSync(pyRun)) {
+          await asrWizardRun(py.exe, ['-m', 'venv', venv], { env: runEnv }, (l) => this.log(l));
+        }
+      }
+      if (this.cancelled) throw new Error('已取消');
+      this.log('运行环境：' + pyRun);
 
       this.status('③ 安装依赖（清华源，约 1-2 分钟）…'); this.pct(30);
-      await asrWizardRun(pyInVenv, ['-m', 'pip', 'install', '-i', ASR_WIZARD.pipIndex, 'sherpa-onnx', 'av'],
-        {}, (l) => this.log(l));
+      await asrWizardRun(pyRun, ['-m', 'pip', 'install', '-i', ASR_WIZARD.pipIndex, 'sherpa-onnx', 'av'],
+        { env: runEnv, windowsHide: true }, (l) => this.log(l));
       if (this.cancelled) throw new Error('已取消');
 
       this.status('④ 写入转写脚本…'); this.pct(48);
@@ -5135,7 +5255,7 @@ class AsrWizardModal extends Modal {
 
       this.status('⑥ 保存设置并检测…'); this.pct(92);
       this.plugin.data.settings.asrDir = base.replace(/\\/g, '/');
-      this.plugin.data.settings.asrPython = pyInVenv.replace(/\\/g, '/');
+      this.plugin.data.settings.asrPython = pyRun.replace(/\\/g, '/');
       await this.plugin.save();
       const r = await this.plugin.checkWhisper();
       if (!r.ok) throw new Error('安装完成但检测未通过：' + (r.err || '未知原因'));
@@ -7375,7 +7495,7 @@ module.exports.__statModal = StatModal;
 module.exports.__stats = { mistakeKey, statSeries, monthStat, heatmapWeeks };
 module.exports.__listen = { mergeHours, topShows, listenDiscoveries, clockLabel, ringSlice, rideText, renderClockRing };
 module.exports.__asrSetup = ASR_SETUP;
-module.exports.__asrWizard = { ASR_WIZARD, AsrWizardModal, asrWizardUrl, asrWizardDetectPython, asrWizardBaseDir, asrWizardSha256 };
+module.exports.__asrWizard = { ASR_WIZARD, AsrWizardModal, asrWizardUrl, asrWizardDetectPython, asrWizardProbePython, asrWizardInstallPortable, asrWizardBaseDir, asrWizardSha256 };
 module.exports.__blind = { pickBlindSegs, segSpan, blindRatio, blindWeeks, BLIND_MIN_SENTENCES };
 module.exports.__blindModal = BlindModal;
 module.exports.__shadow = { scoreShadow, shadowTokens, lcsPairs };
